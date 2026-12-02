@@ -65,7 +65,9 @@ docker compose up --build -d
 
 L’application sera disponible sur <http://localhost:3847>. PostgreSQL est exposé uniquement sur la machine locale au port `5433` (le port `5432` du conteneur reste interne au réseau Docker); ses données persistent dans le volume Docker `postgres-data`. Le volume historique `media-downloader-data` est monté pour importer les anciens comptes JSON et garder leur copie d’archive.
 
-`APP_PASSWORD` sert de code d’invitation pour créer un compte. Il est obligatoire dès que `HOST` n’est pas une interface locale. Pour un accès depuis un réseau, place l’application derrière un proxy HTTPS. Le serveur limite à deux extractions et quatre flux directs simultanés. Le volume PostgreSQL conserve les comptes entre les redémarrages des conteneurs.
+`APP_PASSWORD` sert de code d’invitation pour créer un compte. Il est obligatoire dès que `HOST` n’est pas une interface locale. Pour un accès depuis un réseau, place l’application derrière un proxy HTTPS. Le serveur limite à deux extractions simultanées (tous comptes confondus), à deux extractions en cours ou fichiers prêts par compte, et à quatre flux directs simultanés. Une extraction qui dépasse 30 minutes est arrêtée ; un fichier prêt est supprimé au bout de 15 minutes.
+
+Derrière un proxy (Railway, Nginx…), définis `TRUST_PROXY` avec le nombre de proxys placés devant l’application, par exemple `TRUST_PROXY=1`. Le serveur lit alors l’adresse du client dans `X-Forwarded-For` pour limiter les tentatives de connexion. Sans ce réglage, tous les visiteurs partagent l’adresse du proxy et la limite de tentatives s’applique à tout le monde à la fois. Ne le définis pas si l’application est exposée sans proxy : un client pourrait alors falsifier son adresse. Le volume PostgreSQL conserve les comptes entre les redémarrages des conteneurs.
 
 ## Déploiement sur un hébergeur
 

@@ -19,8 +19,14 @@ const SESSION_COOKIE = "media_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const USER_COLUMNS = `id, username, display_name AS "displayName", password_hash AS "passwordHash", created_at AS "createdAt"`;
 const MAX_BYTES = 500 * 1024 * 1024; // 500 Mo
-const MAX_ACTIVE_JOBS = 2;
+const MAX_ACTIVE_JOBS = 2; // extractions yt-dlp simultanées, tous comptes confondus
+const MAX_JOBS_PER_USER = 2; // extractions en cours ou fichiers prêts par compte
+const JOB_MAX_RUNTIME_MS = 30 * 60 * 1000; // au-delà, yt-dlp est arrêté
+const JOB_RETENTION_MS = 15 * 60 * 1000; // durée de conservation d’un fichier prêt
 const MAX_ACTIVE_STREAMS = 4;
+// Nombre de proxys de confiance devant l’application (ex. 1 sur Railway).
+// 0 : l’adresse du socket est utilisée et X-Forwarded-For est ignoré.
+const TRUST_PROXY_HOPS = Math.max(0, Number.parseInt(process.env.TRUST_PROXY || "0", 10) || 0);
 const ACCOUNT_API_PATHS = new Set([
   "/api/auth/config",
   "/api/auth/me",
@@ -335,8 +341,24 @@ function setSessionCookie(req, res, token, maxAge = SESSION_TTL_MS / 1000) {
   res.setHeader("Set-Cookie", cookie);
 }
 
+function clientIp(req) {
+  const socketIp = req.socket.remoteAddress || "unknown";
+  if (!TRUST_PROXY_HOPS) return socketIp;
+  // Chaque proxy ajoute l’adresse qu’il voit à droite : on remonte du nombre de
+  // proxys de confiance. Les entrées plus à gauche sont fournies par le client.
+  const forwarded = String(req.headers["x-forwarded-for"] || "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return forwarded[forwarded.length - TRUST_PROXY_HOPS] || socketIp;
+}
+
+function authAttemptKey(req, action) {
+  return `${clientIp(req)}:${action}`;
+}
+
 function allowAuthAttempt(req, action) {
-  const key = `${req.socket.remoteAddress || "unknown"}:${action}`;
+  const key = authAttemptKey(req, action);
   const now = Date.now();
   const windowMs = 15 * 60 * 1000;
   const entry = authAttempts.get(key);
@@ -434,7 +456,7 @@ async function handleAccountApi(req, res, parsedReq) {
     }
     const user = userFromRow(result.rows[0]);
     createSession(req, res, user);
-    authAttempts.delete(`${req.socket.remoteAddress || "unknown"}:register`);
+    authAttempts.delete(authAttemptKey(req, "register"));
     return sendJson(res, 201, { ok: true, user: publicUser(user) });
   }
 
@@ -455,7 +477,7 @@ async function handleAccountApi(req, res, parsedReq) {
       return sendJson(res, 401, { error: "Nom d’utilisateur ou mot de passe incorrect." });
     }
 
-    authAttempts.delete(`${req.socket.remoteAddress || "unknown"}:login`);
+    authAttempts.delete(authAttemptKey(req, "login"));
     createSession(req, res, user);
     return sendJson(res, 200, { ok: true, user: publicUser(user) });
   }
@@ -745,12 +767,14 @@ setInterval(() => {
     if (now - attempt.startedAt > 15 * 60 * 1000) authAttempts.delete(key);
   }
   for (const [id, job] of activeJobs.entries()) {
-    if (now - job.createdAt > 15 * 60 * 1000) {
-      if (job.filePath && fs.existsSync(job.filePath)) {
-        fs.unlink(job.filePath, () => {});
-      }
-      activeJobs.delete(id);
-    }
+    const expired = job.status === "downloading"
+      ? now - job.createdAt > JOB_MAX_RUNTIME_MS
+      : now - (job.finishedAt || job.createdAt) > JOB_RETENTION_MS;
+    if (!expired) continue;
+    // Arrête yt-dlp : sinon le processus continue après la suppression du job.
+    if (job.status === "downloading") job.abort.abort();
+    if (job.filePath) fs.unlink(job.filePath, () => {});
+    activeJobs.delete(id);
   }
 }, 60000);
 
@@ -773,7 +797,7 @@ function normalizeMediaUrl(urlStr) {
   }
 }
 
-function runYtDlp(args, onProgress, maxOutput) {
+function runYtDlp(args, onProgress, maxOutput, signal) {
   const commonArgs = [
     "--js-runtimes",
     "node",
@@ -783,7 +807,7 @@ function runYtDlp(args, onProgress, maxOutput) {
 
   const tryExec = (cmd, cmdArgs) => {
     return new Promise((resolve, reject) => {
-      const child = spawn(cmd, cmdArgs, { windowsHide: true });
+      const child = spawn(cmd, cmdArgs, { windowsHide: true, ...(signal ? { signal } : {}) });
       let stdout = "";
       let stderr = "";
       let sizeLimitError = null;
@@ -876,7 +900,7 @@ function runYtDlp(args, onProgress, maxOutput) {
     });
   };
 
-  const canFallback = (err) => err.code !== "MAX_OUTPUT_SIZE";
+  const canFallback = (err) => err.code !== "MAX_OUTPUT_SIZE" && err.name !== "AbortError";
   const pythonBase = path.basename(PYTHON).replace(/\.exe$/i, "").toLowerCase();
   const primaryPythonArgs = pythonBase === "py" ? ["-3", "-m", "yt_dlp"] : ["-m", "yt_dlp"];
   const fallbackPython = async () => {
@@ -903,6 +927,7 @@ function runYtDlp(args, onProgress, maxOutput) {
     .catch((err) => canFallback(err) ? fallbackPython() : Promise.reject(err))
     .catch((err) => {
       if (err.code === "MAX_OUTPUT_SIZE") throw err;
+      if (err.name === "AbortError") throw new Error("Extraction annulée : délai dépassé.");
       if (/Microsoft Store|Python was not found|Python est introuvable|No module named.*yt_dlp|yt_dlp.*not found|ENOENT|not recognized as an internal/i.test(err.message || "")) {
         throw new Error("Python 3 et yt-dlp sont requis. Installe yt-dlp avec `py -3 -m pip install -U yt-dlp`, puis relance le téléchargement.");
       }
@@ -1124,7 +1149,8 @@ async function inspectViaExtractor(target) {
     channel: info.channel || info.uploader || info.creator || null,
     previewUrl: thumb,
     choices,
-    downloadUrl: `/api/extract/download?url=${encodeURIComponent(target)}`,
+    // Le fichier est préparé par /api/job/start puis récupéré par /api/job/download.
+    sourceUrl: target,
   };
 }
 
@@ -1174,7 +1200,7 @@ async function downloadViaExtractorToTempProgress(jobId, target, options, sugges
         job.speed = prog.speed;
         job.eta = prog.eta;
       }
-    }, { prefix: id + ".", maxBytes: MAX_BYTES });
+    }, { prefix: id + ".", maxBytes: MAX_BYTES }, job ? job.abort.signal : undefined);
   } catch (err) {
     try {
       const partialFiles = fs.readdirSync(TMP_DIR).filter((file) => file.startsWith(id + "."));
@@ -1206,6 +1232,7 @@ async function downloadViaExtractorToTempProgress(jobId, target, options, sugges
 
   if (job) {
     job.status = "ready";
+    job.finishedAt = Date.now();
     job.percent = 100;
     job.filePath = filePath;
     job.size = stat.size;
@@ -1214,10 +1241,6 @@ async function downloadViaExtractorToTempProgress(jobId, target, options, sugges
   }
 
   return { filePath, size: stat.size, ext, filename };
-}
-
-async function downloadViaExtractorToTemp(target, options) {
-  return downloadViaExtractorToTempProgress(null, target, options);
 }
 
 function fetchRemote(targetUrl, method = "GET", redirectCount = 0) {
@@ -1450,6 +1473,11 @@ async function handleStream(req, res, target, asDownload) {
   const headers = {
     "Content-Type": contentType,
     "Cache-Control": "no-store",
+    // Le contenu vient d’un site tiers mais est servi depuis notre origine :
+    // un SVG ouvert directement pourrait exécuter du script avec la session de
+    // l’utilisateur. Le bac à sable CSP et nosniff l’en empêchent.
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; media-src 'self'; sandbox",
   };
 
   if (contentLength) headers["Content-Length"] = contentLength;
@@ -1498,43 +1526,6 @@ function mimeFromExt(ext) {
     ".ogg": "audio/ogg",
   };
   return map[ext.toLowerCase()] || "application/octet-stream";
-}
-
-async function handleExtractDownload(req, res, target, options, suggestedTitle) {
-  const opts = options || {
-    mode: "video",
-    height: 0,
-    container: "mp4",
-    audioFormat: "mp3",
-  };
-
-  const { filePath, size, ext } = await downloadViaExtractorToTemp(target, opts);
-  const filename =
-    sanitizeFilename(suggestedTitle || "media") +
-    (ext || (opts.mode === "audio" ? `.${opts.audioFormat}` : `.${opts.container}`));
-
-  res.writeHead(200, {
-    "Content-Type": mimeFromExt(ext),
-    "Content-Length": size,
-    "Content-Disposition": buildContentDisposition(filename),
-    "Cache-Control": "no-store",
-  });
-
-  const stream = fs.createReadStream(filePath);
-  stream.pipe(res);
-  const cleanup = () => {
-    fs.unlink(filePath, () => {});
-  };
-  stream.on("close", cleanup);
-  stream.on("error", () => {
-    cleanup();
-    if (!res.headersSent) sendJson(res, 500, { error: "Erreur d'envoi du fichier." });
-    else res.destroy();
-  });
-  res.on("close", () => {
-    if (!res.writableEnded) stream.destroy();
-    cleanup();
-  });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1586,14 +1577,21 @@ const server = http.createServer(async (req, res) => {
       return await handleStream(req, res, target, true);
     }
 
-    if (parsedReq.pathname === "/api/job/start" && req.method === "GET") {
+    // POST : un autre site ne peut pas lancer d’extraction avec la session de
+    // l’utilisateur, car le cookie SameSite=Lax n’accompagne pas un POST intersite.
+    if (parsedReq.pathname === "/api/job/start" && req.method === "POST") {
       const target = parsedReq.searchParams.get("url");
       if (!target) return sendJson(res, 400, { error: "Paramètre url manquant." });
-      const occupiedJobs = [...activeJobs.values()].filter(
-        (job) => job.status === "downloading" || job.status === "ready"
+      const jobs = [...activeJobs.values()];
+      const userJobs = jobs.filter(
+        (job) => job.ownerId === auth.user.id && (job.status === "downloading" || job.status === "ready")
       ).length;
-      if (occupiedJobs >= MAX_ACTIVE_JOBS) {
-        return sendJson(res, 429, { error: "Trop d’extractions en cours. Réessaie après un téléchargement." });
+      if (userJobs >= MAX_JOBS_PER_USER) {
+        return sendJson(res, 429, { error: "Tu as déjà deux extractions en cours ou prêtes. Récupère-les ou attends qu’elles expirent (15 minutes)." });
+      }
+      const runningJobs = jobs.filter((job) => job.status === "downloading").length;
+      if (runningJobs >= MAX_ACTIVE_JOBS) {
+        return sendJson(res, 429, { error: "Le serveur traite déjà d’autres extractions. Réessaie dans un instant." });
       }
 
       const options = parseDownloadOptions(parsedReq.searchParams);
@@ -1609,6 +1607,8 @@ const server = http.createServer(async (req, res) => {
         speed: "",
         eta: "",
         createdAt: Date.now(),
+        finishedAt: null,
+        abort: new AbortController(),
         filePath: null,
         size: 0,
         filename: "media",
@@ -1619,6 +1619,7 @@ const server = http.createServer(async (req, res) => {
 
       downloadViaExtractorToTempProgress(jobId, target, options, suggestedTitle).catch((err) => {
         job.status = "error";
+        job.finishedAt = Date.now();
         job.error = err.message || "Échec du téléchargement sur le serveur.";
       });
 

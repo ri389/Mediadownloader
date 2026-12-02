@@ -472,27 +472,22 @@ function hideProgressCard(delay = 0) {
   }, delay);
 }
 
-function buildDownloadUrl() {
-  if (!currentMedia?.downloadUrl) return null;
-
-  if (currentMedia.source !== "extractor" || currentMedia.type === "image") {
-    return currentMedia.downloadUrl;
-  }
-
+function buildJobParams() {
   const params = new URLSearchParams();
-  const base = new URL(currentMedia.downloadUrl, window.location.origin);
-  params.set("url", base.searchParams.get("url"));
-  params.set("mode", selectedMode);
+  params.set("url", currentMedia.sourceUrl);
   params.set("title", currentMedia.title || currentMedia.filename || "media");
 
+  // Une image n’a pas d’options : le serveur garde ses valeurs par défaut.
+  if (currentMedia.type === "image") return params;
+
+  params.set("mode", selectedMode);
   if (selectedMode === "audio") {
     params.set("audioFormat", audioFormatSelect.value);
   } else {
     params.set("height", resolutionSelect.value || "0");
     params.set("container", containerSelect.value || "mp4");
   }
-
-  return `/api/extract/download?${params.toString()}`;
+  return params;
 }
 
 function startBrowserDownload(url) {
@@ -513,86 +508,69 @@ function showDownloadStarted() {
 downloadBtn.addEventListener("click", async () => {
   if (!currentMedia) return;
 
-  downloadBtn.disabled = true;
   setStatus("");
   hideProgressCard(0);
 
-  const isExtractor = currentMedia.source === "extractor";
-
-  if (isExtractor && currentMedia.type !== "image") {
-    const params = new URLSearchParams();
-    const base = new URL(currentMedia.downloadUrl, window.location.origin);
-    params.set("url", base.searchParams.get("url"));
-    params.set("mode", selectedMode);
-    params.set("title", currentMedia.title || currentMedia.filename || "media");
-
-    if (selectedMode === "audio") {
-      params.set("audioFormat", audioFormatSelect.value);
-    } else {
-      params.set("height", resolutionSelect.value || "0");
-      params.set("container", containerSelect.value || "mp4");
-    }
-
-    showProgressCard("Extraction", "Extraction du média sur le serveur…", 0, "Connexion au serveur…");
-
-    try {
-      const startRes = await fetch(`/api/job/start?${params.toString()}`);
-      const startData = await readApiJson(startRes);
-      if (!startRes.ok || !startData.ok || !startData.jobId) {
-        throw new Error(startData.error || "Impossible de démarrer le téléchargement.");
-      }
-
-      const jobId = startData.jobId;
-
-      await new Promise((resolve, reject) => {
-        const timer = setInterval(async () => {
-          try {
-            const statusRes = await fetch(`/api/job/status?id=${jobId}`);
-            const data = await readApiJson(statusRes);
-            if (!statusRes.ok) {
-              clearInterval(timer);
-              return reject(new Error(data.error || "Erreur de suivi du téléchargement."));
-            }
-            if (data.status === "error") {
-              clearInterval(timer);
-              return reject(new Error(data.error || "Erreur pendant l'extraction."));
-            }
-
-            const pct = data.percent || 0;
-            const sub = data.totalSize
-              ? `${data.totalSize}${data.eta ? ' · ETA ' + data.eta : ''}`
-              : 'Extraction en cours…';
-            showProgressCard("Extraction", `Récupération depuis ${currentMedia.platform || 'le site'}…`, pct, sub, data.speed);
-
-            if (data.status === "ready") {
-              clearInterval(timer);
-              resolve(data);
-            }
-          } catch (e) {
-            clearInterval(timer);
-            reject(e);
-          }
-        }, 300);
-      });
-
-      if (progressBadge) progressBadge.classList.add("ready");
-      startBrowserDownload(`/api/job/download?id=${encodeURIComponent(jobId)}`);
-      showDownloadStarted();
-    } catch (err) {
-      hideProgressCard(0);
-      setStatus(explainExtractionError(err.message || "Erreur de téléchargement."));
-    } finally {
-      downloadBtn.disabled = false;
-      if (progressBadge) progressBadge.classList.remove("ready");
-      updateDownloadLabel();
-    }
-  } else {
-    const downloadUrl = buildDownloadUrl();
-    if (!downloadUrl) return;
-
-    startBrowserDownload(downloadUrl);
+  if (currentMedia.source !== "extractor") {
+    startBrowserDownload(currentMedia.downloadUrl);
     showDownloadStarted();
+    return;
+  }
+
+  downloadBtn.disabled = true;
+  const params = buildJobParams();
+
+  showProgressCard("Extraction", "Extraction du média sur le serveur…", 0, "Connexion au serveur…");
+
+  try {
+    const startRes = await fetch(`/api/job/start?${params.toString()}`, { method: "POST" });
+    const startData = await readApiJson(startRes);
+    if (!startRes.ok || !startData.ok || !startData.jobId) {
+      throw new Error(startData.error || "Impossible de démarrer le téléchargement.");
+    }
+
+    const jobId = startData.jobId;
+
+    await new Promise((resolve, reject) => {
+      const timer = setInterval(async () => {
+        try {
+          const statusRes = await fetch(`/api/job/status?id=${jobId}`);
+          const data = await readApiJson(statusRes);
+          if (!statusRes.ok) {
+            clearInterval(timer);
+            return reject(new Error(data.error || "Erreur de suivi du téléchargement."));
+          }
+          if (data.status === "error") {
+            clearInterval(timer);
+            return reject(new Error(data.error || "Erreur pendant l'extraction."));
+          }
+
+          const pct = data.percent || 0;
+          const sub = data.totalSize
+            ? `${data.totalSize}${data.eta ? ' · ETA ' + data.eta : ''}`
+            : 'Extraction en cours…';
+          showProgressCard("Extraction", `Récupération depuis ${currentMedia.platform || 'le site'}…`, pct, sub, data.speed);
+
+          if (data.status === "ready") {
+            clearInterval(timer);
+            resolve(data);
+          }
+        } catch (e) {
+          clearInterval(timer);
+          reject(e);
+        }
+      }, 300);
+    });
+
+    if (progressBadge) progressBadge.classList.add("ready");
+    startBrowserDownload(`/api/job/download?id=${encodeURIComponent(jobId)}`);
+    showDownloadStarted();
+  } catch (err) {
+    hideProgressCard(0);
+    setStatus(explainExtractionError(err.message || "Erreur de téléchargement."));
+  } finally {
     downloadBtn.disabled = false;
+    if (progressBadge) progressBadge.classList.remove("ready");
     updateDownloadLabel();
   }
 });
