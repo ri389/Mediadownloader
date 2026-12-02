@@ -1297,6 +1297,7 @@ function fetchRemote(targetUrl, method = "GET", redirectCount = 0) {
 function serveStatic(req, res) {
   let urlPath = decodeURIComponent(new URL(req.url, `http://localhost:${PORT}`).pathname);
   if (urlPath === "/") urlPath = "/index.html";
+  if (urlPath === "/favicon.ico") urlPath = "/favicon.svg";
 
   const normalizedPublicDir = path.normalize(PUBLIC_DIR) + path.sep;
   const filePath = path.normalize(path.join(PUBLIC_DIR, urlPath));
